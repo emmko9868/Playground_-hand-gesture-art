@@ -11,7 +11,6 @@ import {
 const CLOSED_DIST = 0.12;
 const OPEN_DIST = 0.38;
 const LERP_FACTOR = 0.12;
-const TOTAL_FRAMES = 120; // will be overridden by actual loaded count
 
 function calcOpenness(landmarks: Array<{ x: number; y: number }>): number {
   const wrist = landmarks[0];
@@ -28,18 +27,48 @@ function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
+// Hand landmark connections (MediaPipe hand topology)
+const HAND_CONNECTIONS: [number, number][] = [
+  [0,1],[1,2],[2,3],[3,4],       // thumb
+  [0,5],[5,6],[6,7],[7,8],       // index
+  [0,9],[9,10],[10,11],[11,12],  // middle
+  [0,13],[13,14],[14,15],[15,16],// ring
+  [0,17],[17,18],[18,19],[19,20],// pinky
+  [5,9],[9,13],[13,17],          // knuckle bar
+];
+
+const PREVIEW_W = 320;
+const PREVIEW_H = 240;
+
 export default function HandFlower() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const framesRef = useRef<HTMLImageElement[]>([]);
   const opennessRef = useRef(0);
   const landmarkerRef = useRef<HandLandmarker | null>(null);
   const rafRef = useRef<number>(0);
+  const lastLandmarksRef = useRef<Array<{ x: number; y: number; z: number }> | null>(null);
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [statusMsg, setStatusMsg] = useState("Loading...");
 
   useEffect(() => {
     let cancelled = false;
+    let stream: MediaStream | null = null;
+
+    const resize = () => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext("2d")!;
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = window.innerWidth * dpr;
+      canvas.height = window.innerHeight * dpr;
+      canvas.style.width = window.innerWidth + "px";
+      canvas.style.height = window.innerHeight + "px";
+      ctx.scale(dpr, dpr);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+    };
 
     async function init() {
       try {
@@ -48,120 +77,132 @@ export default function HandFlower() {
         const images: HTMLImageElement[] = [];
         let frameCount = 0;
 
-        // Probe how many frames exist (binary search would be faster but
-        // simple linear probe is fine for up to ~500 frames)
         await new Promise<void>((resolve) => {
           function tryLoad(n: number) {
+            if (cancelled) return resolve();
             const img = new Image();
-            const padded = String(n).padStart(4, "0");
-            img.src = `/frames/${padded}.png`;
+            img.src = `/frames/${String(n).padStart(4, "0")}.png`;
             img.onload = () => {
               images.push(img);
               frameCount = n;
               tryLoad(n + 1);
             };
-            img.onerror = () => {
-              resolve();
-            };
+            img.onerror = () => resolve();
           }
           tryLoad(1);
         });
 
         if (cancelled) return;
-
         if (frameCount === 0) {
           setStatus("error");
-          setStatusMsg("No frames found in /public/frames/. Run ffmpeg extraction first.");
+          setStatusMsg("No frames found in /public/frames/");
           return;
         }
 
         framesRef.current = images;
-        setStatusMsg(`Loaded ${frameCount} frames. Starting camera...`);
+        setStatusMsg(`Starting camera...`);
 
         // 2. Webcam
-        const stream = await navigator.mediaDevices.getUserMedia({
+        stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: "user", width: 640, height: 480 },
         });
-        if (cancelled) { stream.getTracks().forEach((t) => t.stop()); return; }
+        if (cancelled) {
+          stream.getTracks().forEach(t => t.stop());
+          return;
+        }
 
         const video = videoRef.current!;
         video.srcObject = stream;
         await video.play();
 
-        // 3. MediaPipe HandLandmarker
-        setStatusMsg("Loading hand detection model...");
+        // 3. MediaPipe
         const vision = await FilesetResolver.forVisionTasks(
           "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm"
         );
         const landmarker = await HandLandmarker.createFromOptions(vision, {
           baseOptions: {
-            modelAssetPath:
-              "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
             delegate: "GPU",
           },
           runningMode: "VIDEO",
           numHands: 1,
         });
-        if (cancelled) { stream.getTracks().forEach((t) => t.stop()); return; }
+
+        if (cancelled) {
+          landmarker.close();
+          stream.getTracks().forEach(t => t.stop());
+          return;
+        }
 
         landmarkerRef.current = landmarker;
         setStatus("ready");
-        setStatusMsg("");
 
-        // 4. Render loop
+        // 4. Loop
         const canvas = canvasRef.current!;
         const ctx = canvas.getContext("2d")!;
-        let lastTime = 0;
-
-        function resize() {
-          canvas.width = window.innerWidth;
-          canvas.height = window.innerHeight;
-        }
         resize();
         window.addEventListener("resize", resize);
 
+        let lastTime = 0;
         function loop(time: number) {
           if (cancelled) return;
           rafRef.current = requestAnimationFrame(loop);
 
-          // Detect hand
           if (video.readyState >= 2 && time !== lastTime) {
             lastTime = time;
-            const result: HandLandmarkerResult = landmarker.detectForVideo(video, time);
+            const result = landmarker.detectForVideo(video, time);
             if (result.landmarks.length > 0) {
+              lastLandmarksRef.current = result.landmarks[0];
               const target = calcOpenness(result.landmarks[0]);
               opennessRef.current = lerp(opennessRef.current, target, LERP_FACTOR);
             } else {
-              // Slowly close when no hand detected
+              lastLandmarksRef.current = null;
               opennessRef.current = lerp(opennessRef.current, 0, LERP_FACTOR * 0.5);
             }
           }
 
-          // Draw frame
           const frames = framesRef.current;
           if (frames.length === 0) return;
 
-          const idx = Math.round(opennessRef.current * (frames.length - 1));
+          const idx = Math.round((1 - opennessRef.current) * (frames.length - 1));
           const frame = frames[Math.max(0, Math.min(idx, frames.length - 1))];
 
-          // Cover-fit the frame onto canvas
-          const scaleX = canvas.width / frame.naturalWidth;
-          const scaleY = canvas.height / frame.naturalHeight;
-          const scale = Math.max(scaleX, scaleY);
+          const cssW = window.innerWidth;
+          const cssH = window.innerHeight;
+          const scale = Math.max(cssW / frame.naturalWidth, cssH / frame.naturalHeight);
           const w = frame.naturalWidth * scale;
           const h = frame.naturalHeight * scale;
-          const x = (canvas.width - w) / 2;
-          const y = (canvas.height - h) / 2;
+          const x = (cssW - w) / 2;
+          const y = (cssH - h) / 2;
 
-          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          ctx.clearRect(0, 0, cssW, cssH);
           ctx.drawImage(frame, x, y, w, h);
-        }
 
+          // Preview
+          const preview = previewCanvasRef.current;
+          if (preview) {
+            const pc = preview.getContext("2d")!;
+            pc.save();
+            pc.translate(PREVIEW_W, 0);
+            pc.scale(-1, 1);
+            pc.drawImage(video, 0, 0, PREVIEW_W, PREVIEW_H);
+            pc.restore();
+
+            const lm = lastLandmarksRef.current;
+            if (lm) {
+              pc.strokeStyle = "#4ade80";
+              pc.lineWidth = 1.5;
+              for (const [a, b] of HAND_CONNECTIONS) {
+                pc.beginPath();
+                pc.moveTo((1 - lm[a].x) * PREVIEW_W, lm[a].y * PREVIEW_H);
+                pc.lineTo((1 - lm[b].x) * PREVIEW_W, lm[b].y * PREVIEW_H);
+                pc.stroke();
+              }
+            }
+          }
+        }
         rafRef.current = requestAnimationFrame(loop);
 
-        return () => {
-          window.removeEventListener("resize", resize);
-        };
       } catch (err) {
         if (!cancelled) {
           console.error(err);
@@ -175,11 +216,11 @@ export default function HandFlower() {
 
     return () => {
       cancelled = true;
+      window.removeEventListener("resize", resize);
       cancelAnimationFrame(rafRef.current);
       landmarkerRef.current?.close();
-      const video = videoRef.current;
-      if (video?.srcObject) {
-        (video.srcObject as MediaStream).getTracks().forEach((t) => t.stop());
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
       }
     };
   }, []);
@@ -199,6 +240,17 @@ export default function HandFlower() {
         ref={canvasRef}
         className="fixed inset-0 w-full h-full"
         style={{ background: "black" }}
+      />
+
+      {/* Preview: webcam + landmarks, bottom-right */}
+      <canvas
+        ref={previewCanvasRef}
+        width={PREVIEW_W}
+        height={PREVIEW_H}
+        className="fixed bottom-5 right-5 rounded-2xl"
+        style={{
+          boxShadow: "0 0 0 1px rgba(255,255,255,0.12), 0 8px 32px rgba(0,0,0,0.6)",
+        }}
       />
 
       {/* Status overlay — hidden once ready */}
